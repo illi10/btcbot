@@ -40,8 +40,22 @@ function loadCfg() {
   c.autoMin = c.autoMin !== false;
   return c;
 }
+/* 狀態檔記著所有持倉。讀不到（不存在）＝第一次執行；存在但壞掉＝不可當作「沒有持倉」繼續跑（會重複開倉、超過風險上限），
+   備份後停止交易並立即通知 */
 function loadState() {
-  try { return JSON.parse(fs.readFileSync(STATE_FILE, "utf8")); } catch (e) { return {trades: [], closed: [], lastBar: 0, day: null, peak: 0}; }
+  let txt;
+  try { txt = fs.readFileSync(STATE_FILE, "utf8"); }
+  catch (e) { if (e.code === "ENOENT") return {trades: [], closed: [], lastBar: 0, day: null, peak: 0}; throw e; }
+  try {
+    const S = JSON.parse(txt);
+    if (!S || typeof S !== "object" || !Array.isArray(S.trades)) throw new Error("格式不對");
+    S.closed = S.closed || []; return S;
+  } catch (e) {
+    const bak = path.join(DIR, "state.corrupt.json");
+    try { if (!fs.existsSync(bak)) fs.copyFileSync(STATE_FILE, bak); } catch (e2) {}
+    const err = new Error(`狀態檔 state.json 損毀（已備份為 state.corrupt.json）。為避免重複開倉，已暫停交易；交易所上的止損仍有效。請截圖給 Claude 處理。`);
+    err.urgent = true; throw err;
+  }
 }
 function saveState(S) { fs.writeFileSync(STATE_FILE + ".tmp", JSON.stringify(S, null, 1)); fs.renameSync(STATE_FILE + ".tmp", STATE_FILE); }
 
@@ -213,16 +227,23 @@ async function updateNav(S, equity, now) {
 /* ── ① 對帳：每次執行都做 ── */
 async function reconcile(S) {
   if (!S.trades.length) return;
-  const pos = await positions();
+  const pos = await positions(), trackedKey = {};
+  for (const t of S.trades) { const k = pk(t.sym, t.side); trackedKey[k] = (trackedKey[k] || 0) + (t.remQ ?? t.qty); }
   for (const t of [...S.trades]) {
-    const amt = pos[pk(t.sym, t.side)] || 0;                             // 這一筆所屬方向的持倉（同方向多筆會合併）
+    const key = pk(t.sym, t.side), amt = pos[key] || 0;                  // 這一筆所屬方向的持倉（同方向多筆會合併）
     const sl = await getProt(t, "sl"), tp = await getProt(t, "tp");
     /* base＝目前這張止盈單下單時的數量（止盈部分成交後被撤再補掛，會換成剩餘數量）；rem＝這一筆還在場上的數量 */
     const base = t.remQ ?? t.qty, exec0 = tp && tp.raw ? +tp.raw.executedQty || 0 : 0, rem = base - exec0;
-    let exit = null;
-    if (sl && CLOSED.has(sl.algoStatus)) exit = {why: "止損", px: +sl.actualPrice || t.sl};
+    let exit = null, slGhost = false;
+    if (sl && CLOSED.has(sl.algoStatus)) {
+      /* 止損條件單顯示已觸發，但沒有成交價、而且這個方向的持倉沒有少掉這一筆（觸發後的市價單沒成交）：不能當作已出場 */
+      if (!(+sl.actualPrice > 0) && amt > (trackedKey[key] || 0) - 0.5 * rem) {
+        slGhost = true;
+        notify("⚠ 止損觸發但倉位沒減少", `${t.sym}：重新掛止損；若價格已越過止損，改為立即市價平倉。`, true);
+      } else exit = {why: "止損", px: +sl.actualPrice || t.sl};
+    }
     else if (tp && CLOSED.has(tp.algoStatus)) exit = {why: "止盈", px: +tp.actualPrice || t.tp};
-    else if (amt < rem * 0.5) exit = {why: "倉位已不在（可能手動平倉或強平）", px: NaN};
+    if (!exit && !slGhost && amt < rem * 0.5) exit = {why: "倉位已不在（可能手動平倉或強平）", px: NaN};
     if (exit) {
       if (exit.why === "止損") await cancelProt(t, "tp");
       else if (exit.why === "止盈") await cancelProt(t, "sl");
@@ -231,7 +252,7 @@ async function reconcile(S) {
       continue;
     }
     /* 止盈限價單部分成交：止損數量改成剩餘數量，避免止損觸發時平掉同方向其他筆的倉位 */
-    if (exec0 > 0 && sl && sl.algoStatus === "NEW" && Date.now() < t.deadline) {
+    if (exec0 > 0 && !slGhost && sl && sl.algoStatus === "NEW" && Date.now() < t.deadline) {
       const F = (await tradeFilters())[t.sym], remS = F ? roundTo(rem, F.step, "floor").toFixed(dec(F.step)) : null;
       if (remS && +remS > 0 && (t.slQtyS || t.remS || t.qtyS) !== remS && await cancelAlgo(t.slId)) {
         const prevQ = t.slQtyS; t.slQtyS = remS; t.slN = (t.slN || 0) + 1;
@@ -260,7 +281,13 @@ async function reconcile(S) {
     for (const kind of ["sl", "tp"]) {
       const o = kind === "sl" ? sl : tp;
       if (kind === "tp" && t.tpS === null) continue;
-      if (t[kind + "Id"] && !(o && DEAD.has(o.algoStatus))) continue;     // 查詢失敗時不補掛，避免重複
+      const dead = kind === "sl" && slGhost || (o && DEAD.has(o.algoStatus));
+      if (t[kind + "Id"] && !dead) continue;                               // 查詢失敗時不補掛，避免重複
+      if (kind === "sl") {                                                 // 補掛的止損數量不超過這個方向實際的持倉
+        const F = (await tradeFilters())[t.sym], cur = t.slQtyS || t.remS || t.qtyS;
+        const capS = F ? roundTo(Math.min(rem, amt), F.step, "floor").toFixed(dec(F.step)) : null;
+        if (capS && +capS > 0 && +capS < +cur - 1e-12) t.slQtyS = capS;
+      }
       if (kind === "tp" && exec0 > 0) {                                    // 止盈部分成交後被撤：補掛剩餘數量
         const F = (await tradeFilters())[t.sym];
         t.remQ = rem; t.remS = F ? roundTo(rem, F.step, "floor").toFixed(dec(F.step)) : String(rem);
@@ -376,14 +403,26 @@ function plans(A, closeT, equity, prices) {          // bars.time 是收盤時�
   return out;
 }
 
+/* 槓桿：同一個幣的所有倉位共用一個槓桿設定。
+   ①這個幣已有倉位 → 沿用（取既有各筆中最高者當作實際值，最保守），不調整；若高於這筆的安全上限（強平距離 ≥ 止損 2 倍）就略過。
+   ②這個幣沒有倉位 → 同一批同幣的新單全部用其中最低的槓桿（較低槓桿只是多用保證金，對每一筆都安全）。 */
+function levFor(S, pl, all) {
+  const live = S.trades.filter(t => t.sym === pl.sym);
+  if (live.length) { const lev = Math.max(...live.map(t => t.lev || 20)); return lev <= pl.lev ? {lev, keep: true} : {lev, skip: true}; }
+  return {lev: Math.min(...all.filter(x => x.sym === pl.sym).map(x => x.lev))};
+}
+
 /* ── 開倉：市價單＋止損＋止盈（數量＝這一筆；雙向持倉用 positionSide 指定平哪一邊，單向持倉用 reduceOnly） ── */
 async function openTrade(S, pl, barT, F) {
   const id = cid(pl.sym, pl.strat, barT);
   if (S.trades.some(t => t.id === id) || (S.closed || []).some(t => t.id === id)) return null;   // 同一根 K 的同一訊號只做一次
-  try { await api("POST", "/fapi/v1/marginType", {symbol: pl.sym, marginType: "ISOLATED"}); }
-  catch (e) { if (![-4046, -4048].includes(e.code)) throw e; }          // -4046 本來就是逐倉；-4048 已有倉位（沿用原設定）
-  try { await api("POST", "/fapi/v1/leverage", {symbol: pl.sym, leverage: pl.lev}); }
-  catch (e) { if (!(S.trades.some(t => t.sym === pl.sym))) throw e; }   // 已有倉位時沿用原槓桿
+  /* 同一個幣已有倉位：保證金模式與槓桿都不動（槓桿是整個幣共用，調高會讓既有倉位的強平價變近；逐倉有倉位時也不能調降）。
+     能不能用既有槓桿，已由 levFor() 事先檢查 */
+  if (!S.trades.some(t => t.sym === pl.sym)) {
+    try { await api("POST", "/fapi/v1/marginType", {symbol: pl.sym, marginType: "ISOLATED"}); }
+    catch (e) { if (e.code !== -4046) throw e; }                       // -4046＝本來就是逐倉
+    await api("POST", "/fapi/v1/leverage", {symbol: pl.sym, leverage: pl.lev});   // 設不成功就不開倉
+  }
   const qtyS = pl.qty.toFixed(dec(F.step));
   S.pending = {id, pl, barT}; saveState(S);                            // 先記下，萬一中途當掉，下次可接手
   let o;
@@ -423,7 +462,7 @@ async function main() {
   if (CFG.baseUrl) BASE = CFG.baseUrl;                                  // 測試用
   const S = loadState(), now = Date.now();
   const trade = CFG.mode !== "notify";
-  let eq = CFG.equity;
+  let eq = CFG.equity, untracked = [];
   if (trade) {
     /* 換了模式或金鑰（例如模擬交易→實盤）：舊帳戶的持倉紀錄與淨值不適用，封存後重新起算 */
     const tag = CFG.mode + ":" + crypto.createHash("sha1").update(CFG.apiKey).digest("hex").slice(0, 12);
@@ -454,6 +493,14 @@ async function main() {
       else { delete S.pending; saveState(S); }
     }
     await reconcile(S);
+    /* 帳戶裡有程式沒在管理的倉位（狀態檔遺失、手動下單、其他程式）：真實風險算不出來，不開新倉，每天提醒一次 */
+    const pos0 = await positions(), tracked = {};
+    for (const t of S.trades) { const k = pk(t.sym, t.side); tracked[k] = (tracked[k] || 0) + (t.remQ ?? t.qty); }
+    untracked = Object.entries(pos0).filter(([k, a]) => a - (tracked[k] || 0) > Math.max(1e-9, a * 1e-6)).map(([k]) => k.replace("USDT|LONG", " 多").replace("USDT|SHORT", " 空"));
+    if (untracked.length && S.extraWarn !== Math.floor(now / D1)) {
+      S.extraWarn = Math.floor(now / D1); saveState(S);
+      notify("⚠ 帳戶有不是程式開的倉位", `${untracked.join("、")}：程式不會替它掛止損，也暫停開新倉，直到它平掉。這個帳戶請只給程式用。`, true);
+    }
     const acct = await account();
     eq = CFG.equity > 0 ? Math.min(CFG.equity, acct.equity) : acct.equity;   // 資金設 0＝跟著帳戶
     const N = await updateNav(S, acct.equity, now);
@@ -480,6 +527,7 @@ async function main() {
 
   /* 不開新倉的情況 */
   const blocks = [];
+  if (untracked.length) blocks.push(`帳戶有不是程式開的倉位（${untracked.join("、")}）`);
   if (A.mode === "stop") blocks.push("系統已停用（見網頁最上方）");
   if (A.mode === "paper") blocks.push("不符試行資格");
   if (trade && S.nav && S.nav.index <= S.nav.peak * (1 - A.ddStop)) blocks.push(`實際帳戶（扣除入出金）從高點回落達 ${(A.ddStop * 100).toFixed(0)}%`);
@@ -508,18 +556,20 @@ async function main() {
     if (!why && usedNot + pl.notional / eq > levCap + 1e-9) why = "實際帳戶持倉已達總名目上限";
     if (!why && trade && !HEDGE && (pos[pk(pl.sym, -pl.side)] || 0) > 0) why = SKIP.opposite;
     if (!why && trade && !F[pl.sym]) why = "交易端沒有這個合約";
+    const L = levFor(S, pl, all);
+    if (!why && trade && L.skip) why = `同幣已有倉位，槓桿 ${L.lev}x 高於這筆的安全上限 ${pl.lev}x`;
     if (why) { lines.push(`略過 ${tag}：${why}`); continue; }
     if (!trade) {
       const tp = pl.st.tp_atr ? pl.price + pl.side * pl.st.tp_atr * pl.u : null, d = pl.price < 10 ? 4 : 2;
       const gain = tp ? pl.qty * (pl.st.tp_atr * pl.u - (E.FEE_BPS + E.SLIP_BPS + MAKER_BPS) / 1e4 * pl.price) : null;
-      lines.push(`${tag} ${E.qtyFmt(pl.qty, (A.filters[pl.sym] || {step: 0.001}).step)} ${E.coin(pl.sym)}、逐倉 ${pl.lev}x、止損 ${(pl.price - pl.side * pl.dist).toFixed(d)}（虧約 ${pl.risk.toFixed(2)}U）${tp ? `、止盈 ${tp.toFixed(d)}（賺約 ${gain.toFixed(2)}U）` : ""}`);
+      lines.push(`${tag} ${E.qtyFmt(pl.qty, (A.filters[pl.sym] || {step: 0.001}).step)} ${E.coin(pl.sym)}、逐倉 ${L.lev}x、止損 ${(pl.price - pl.side * pl.dist).toFixed(d)}（虧約 ${pl.risk.toFixed(2)}U）${tp ? `、止盈 ${tp.toFixed(d)}（賺約 ${gain.toFixed(2)}U）` : ""}`);
       used += pl.actRisk; usedNot += pl.notional / eq; usedCoin[pl.sym] = (usedCoin[pl.sym] || 0) + pl.actRisk;
       continue;
     }
     const q = roundTo(pl.qty, F[pl.sym].step, "floor");
     if (!(q > 0) || q * pl.price < (F[pl.sym].min || 0)) { lines.push(`略過 ${tag}：數量低於交易端最小量`); continue; }
     try {
-      const t = await openTrade(S, {...pl, qty: q}, barT, F[pl.sym]);
+      const t = await openTrade(S, {...pl, qty: q, lev: L.lev}, barT, F[pl.sym]);
       if (t) {
         used += t.riskUsd / eq; usedNot += t.qty * t.entry / eq; usedCoin[pl.sym] = (usedCoin[pl.sym] || 0) + t.riskUsd / eq; pos[pk(pl.sym, pl.side)] = (pos[pk(pl.sym, pl.side)] || 0) + t.qty;
         const gain = t.tp === null ? null : t.qty * (Math.abs(t.tp - t.entry) - (E.FEE_BPS + E.SLIP_BPS + MAKER_BPS) / 1e4 * t.entry);
@@ -579,15 +629,23 @@ async function run() {
     return;
   }
   if (cmd === "test-notify") { notify("BTC 組合 通知測試", "看到這則就代表通知正常。"); return; }
-  try { const st = fs.statSync(LOCK); if (Date.now() - st.mtimeMs < 40 * 60000) { log("上一次還在執行，略過"); return; } fs.unlinkSync(LOCK); } catch (e) {}
-  fs.writeFileSync(LOCK, String(process.pid));
-  try { await main(); S_failN(0); }
+  /* 鎖檔：用「不存在才建立」一步完成，兩個排程同時啟動也只會有一個執行；超過 40 分鐘的舊鎖視為當機殘留 */
+  try { const st = fs.statSync(LOCK); if (Date.now() - st.mtimeMs >= 40 * 60000) fs.unlinkSync(LOCK); } catch (e) {}
+  let fd; try { fd = fs.openSync(LOCK, "wx"); } catch (e) { log("上一次還在執行，略過"); return; }
+  fs.writeSync(fd, String(process.pid)); fs.closeSync(fd);
+  try { await main(); failN(0); }
   catch (e) {
     log("錯誤：" + (e.stack || e.message));
-    const n = S_failN(1);
-    if (n === 3 || n % 12 === 0) notify("⚠ 自動交易連續出錯", `${e.message}（已連續 ${n} 次）。已開的倉位止損仍掛在交易所。`, true);
+    const n = failN(1);
+    if ((e.urgent && n % 12 === 1) || n === 3 || n % 12 === 0) notify(e.urgent ? "⚠ 自動交易已暫停" : "⚠ 自動交易連續出錯", `${e.message}${e.urgent ? "" : `（已連續 ${n} 次）。已開的倉位止損仍掛在交易所。`}`, true);
   } finally { try { fs.unlinkSync(LOCK); } catch (e) {} }
 }
-function S_failN(add) { const S = loadState(); S.failN = add ? (S.failN || 0) + 1 : 0; saveState(S); return S.failN; }
+/* 連續失敗次數另存一個檔，不碰 state.json（狀態檔壞掉時也不會被覆寫） */
+function failN(add) {
+  const f = path.join(DIR, "fail.json"); let n = 0;
+  try { n = JSON.parse(fs.readFileSync(f, "utf8")).n || 0; } catch (e) {}
+  n = add ? n + 1 : 0; try { fs.writeFileSync(f, JSON.stringify({n})); } catch (e) {}
+  return n;
+}
 if (require.main === module) run();
-module.exports = {plans, roundTo, cid, main, reconcile, loadState};
+module.exports = {plans, roundTo, cid, main, reconcile, loadState, levFor, openTrade};
