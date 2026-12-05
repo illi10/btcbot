@@ -2,6 +2,7 @@
 /* 多幣趨勢自動交易（Termux / Node.js）
  * 訊號、選幣、風險與停用規則全部沿用網頁 index.html 的同一套引擎（engine.js 由同一份原始碼產生）。
  * 模式：notify＝只通知不下單；testnet＝Binance 合約測試網；live＝實盤。
+ * 帳戶持倉模式：雙向持倉（同一個幣可同時多空，和回測引擎相同）；帳戶沒有持倉與掛單時會自動切換。
  * 每次執行：①對帳（止損／止盈是否成交、到期平倉、補掛缺少的保護單）②若剛過 4 小時收盤，分析並開新倉。
  * 用法：node bot.js            執行一次（給排程用）
  *       node bot.js status     顯示目前狀態
@@ -98,10 +99,23 @@ async function account() {
   const a = await api("GET", "/fapi/v3/account");
   return {equity: +a.totalMarginBalance, wallet: +a.totalWalletBalance, avail: +a.availableBalance};
 }
+/* 持倉模式：雙向持倉（同一個幣可同時多空，和回測引擎相同）。單向持倉帳戶也能跑，但同幣反向的訊號會略過 */
+let HEDGE = true;
+const PS = side => side > 0 ? "LONG" : "SHORT";
+const pk = (sym, side) => sym + "|" + PS(side);
+/* 持倉依方向分開：{"ETHUSDT|LONG": 0.5, "ETHUSDT|SHORT": 0.2}（數量一律為正）。單向持倉帳戶依正負號歸到多或空 */
 async function positions() {
-  const m = {}; for (const p of await api("GET", "/fapi/v3/positionRisk")) m[p.symbol] = (m[p.symbol] || 0) + +p.positionAmt;
+  const m = {};
+  for (const p of await api("GET", "/fapi/v3/positionRisk")) {
+    const a = +p.positionAmt; if (!a) continue;
+    const k = p.symbol + "|" + (p.positionSide === "LONG" || p.positionSide === "SHORT" ? p.positionSide : a > 0 ? "LONG" : "SHORT");
+    m[k] = (m[k] || 0) + Math.abs(a);
+  }
   return m;
 }
+const hasPos = (pos, sym) => (pos[sym + "|LONG"] || 0) > 0 || (pos[sym + "|SHORT"] || 0) > 0;
+/* 平倉方向的參數：雙向持倉送 positionSide（不能送 reduceOnly）；單向持倉送 reduceOnly */
+const closeArgs = t => HEDGE ? {positionSide: PS(t.side)} : {reduceOnly: "true"};
 let TICKS = null;                       // 交易端的下單規則：數量級距、最小名目、價格級距
 async function tradeFilters() {
   if (TICKS) return TICKS;
@@ -140,14 +154,14 @@ async function placeProtect(t, kind) {          // kind: "sl"（止損：市價�
   if (old && !DEAD.has(old.algoStatus)) { t[kind + "Id"] = id; return old; }
   const side = t.side > 0 ? "SELL" : "BUY";
   const js = kind === "sl"
-    ? await api("POST", "/fapi/v1/algoOrder", {algoType: "CONDITIONAL", symbol: t.sym, side, type: "STOP_MARKET", quantity: t.qtyS, reduceOnly: "true",
+    ? await api("POST", "/fapi/v1/algoOrder", {algoType: "CONDITIONAL", symbol: t.sym, side, type: "STOP_MARKET", quantity: t.slQtyS || t.remS || t.qtyS, ...closeArgs(t),
         triggerPrice: t.slS, workingType: "CONTRACT_PRICE", clientAlgoId: id})
-    : await api("POST", "/fapi/v1/order", {symbol: t.sym, side, type: "LIMIT", timeInForce: "GTC", price: t.tpS, quantity: t.qtyS, reduceOnly: "true",
+    : await api("POST", "/fapi/v1/order", {symbol: t.sym, side, type: "LIMIT", timeInForce: "GTC", price: t.tpS, quantity: t.remS || t.qtyS, ...closeArgs(t),
         newClientOrderId: id});
   t[kind + "Id"] = id; return js;
 }
 async function marketClose(t, qty) {
-  return api("POST", "/fapi/v1/order", {symbol: t.sym, side: t.side > 0 ? "SELL" : "BUY", type: "MARKET", quantity: qty, reduceOnly: "true",
+  return api("POST", "/fapi/v1/order", {symbol: t.sym, side: t.side > 0 ? "SELL" : "BUY", type: "MARKET", quantity: qty, ...closeArgs(t),
     newClientOrderId: cid(t.id, "close", Date.now()), newOrderRespType: "RESULT"});
 }
 
@@ -201,15 +215,14 @@ async function reconcile(S) {
   if (!S.trades.length) return;
   const pos = await positions();
   for (const t of [...S.trades]) {
-    const amt = pos[t.sym] || 0;
+    const amt = pos[pk(t.sym, t.side)] || 0;                             // 這一筆所屬方向的持倉（同方向多筆會合併）
     const sl = await getProt(t, "sl"), tp = await getProt(t, "tp");
+    /* base＝目前這張止盈單下單時的數量（止盈部分成交後被撤再補掛，會換成剩餘數量）；rem＝這一筆還在場上的數量 */
+    const base = t.remQ ?? t.qty, exec0 = tp && tp.raw ? +tp.raw.executedQty || 0 : 0, rem = base - exec0;
     let exit = null;
     if (sl && CLOSED.has(sl.algoStatus)) exit = {why: "止損", px: +sl.actualPrice || t.sl};
     else if (tp && CLOSED.has(tp.algoStatus)) exit = {why: "止盈", px: +tp.actualPrice || t.tp};
-    else {
-      const rem = t.qty - (tp && tp.raw ? +tp.raw.executedQty || 0 : 0);   // 止盈限價單部分成交後，剩餘數量
-      if (Math.sign(amt) !== t.side || Math.abs(amt) < rem * 0.5) exit = {why: "倉位已不在（可能手動平倉或強平）", px: NaN};
-    }
+    else if (amt < rem * 0.5) exit = {why: "倉位已不在（可能手動平倉或強平）", px: NaN};
     if (exit) {
       if (exit.why === "止損") await cancelProt(t, "tp");
       else if (exit.why === "止盈") await cancelProt(t, "sl");
@@ -217,11 +230,27 @@ async function reconcile(S) {
       closeTrade(S, t, exit.why, exit.px);
       continue;
     }
-    /* 到期：市價平掉這一筆的數量 */
+    /* 止盈限價單部分成交：止損數量改成剩餘數量，避免止損觸發時平掉同方向其他筆的倉位 */
+    if (exec0 > 0 && sl && sl.algoStatus === "NEW" && Date.now() < t.deadline) {
+      const F = (await tradeFilters())[t.sym], remS = F ? roundTo(rem, F.step, "floor").toFixed(dec(F.step)) : null;
+      if (remS && +remS > 0 && (t.slQtyS || t.remS || t.qtyS) !== remS && await cancelAlgo(t.slId)) {
+        const prevQ = t.slQtyS; t.slQtyS = remS; t.slN = (t.slN || 0) + 1;
+        try { await placeProtect(t, "sl"); log(`${t.sym} 止盈部分成交，止損數量改為 ${remS}`); saveState(S); }
+        catch (e) {
+          try { const r = await marketClose(t, remS); await cancelProt(t, "tp"); closeTrade(S, t, "止損改量失敗，已平倉", +r.avgPrice || NaN); }
+          catch (e2) { t.slQtyS = prevQ; notify("⚠ 止損遺失且平倉失敗", `${t.sym}：${e2.message}。請立刻手動處理。`, true); }
+          continue;
+        }
+      }
+    }
+    /* 到期：撤掉止盈，市價平掉這一筆剩下的數量（扣掉止盈已成交的部分，且不超過該方向的持倉） */
     if (Date.now() >= t.deadline) {
       try {
         await cancelProt(t, "tp");
-        const r = await marketClose(t, t.qtyS);
+        const tp2 = await getProt(t, "tp"), exec = tp2 && tp2.raw ? +tp2.raw.executedQty || 0 : exec0;
+        const F = (await tradeFilters())[t.sym], q = Math.min(base - exec, amt);
+        const qS = F ? roundTo(q, F.step, "floor").toFixed(dec(F.step)) : t.qtyS;
+        const r = await marketClose(t, qS);
         await cancelProt(t, "sl");
         closeTrade(S, t, "到期平倉", +r.avgPrice || NaN);
       } catch (e) { notify("⚠ 到期平倉失敗", `${t.sym}：${e.message}。請手動市價平倉 ${t.qtyS}。`, true); }
@@ -232,11 +261,15 @@ async function reconcile(S) {
       const o = kind === "sl" ? sl : tp;
       if (kind === "tp" && t.tpS === null) continue;
       if (t[kind + "Id"] && !(o && DEAD.has(o.algoStatus))) continue;     // 查詢失敗時不補掛，避免重複
+      if (kind === "tp" && exec0 > 0) {                                    // 止盈部分成交後被撤：補掛剩餘數量
+        const F = (await tradeFilters())[t.sym];
+        t.remQ = rem; t.remS = F ? roundTo(rem, F.step, "floor").toFixed(dec(F.step)) : String(rem);
+      }
       t[kind + "N"] = (t[kind + "N"] || 0) + 1;
       try { await placeProtect(t, kind); log(`補掛${kind === "sl" ? "止損" : "止盈"} ${t.sym}`); }
       catch (e) {
         if (kind === "sl") {
-          try { const r = await marketClose(t, t.qtyS); await cancelProt(t, "tp"); closeTrade(S, t, "止損無法掛上，已平倉", +r.avgPrice || NaN); }
+          try { const r = await marketClose(t, t.slQtyS || t.remS || t.qtyS); await cancelProt(t, "tp"); closeTrade(S, t, "止損無法掛上，已平倉", +r.avgPrice || NaN); }
           catch (e2) { notify("⚠ 止損遺失且平倉失敗", `${t.sym}：${e2.message}。請立刻手動處理。`, true); }
           break;
         }
@@ -247,7 +280,7 @@ async function reconcile(S) {
   }
   /* 某幣已無倉位：清掉該幣殘留的條件單 */
   const live = new Set(S.trades.map(t => t.sym));
-  for (const sym of S.touched || []) if (!live.has(sym) && !(pos[sym])) { try { await api("DELETE", "/fapi/v1/algoOpenOrders", {symbol: sym}); } catch (e) {} try { await api("DELETE", "/fapi/v1/allOpenOrders", {symbol: sym}); } catch (e) {} }
+  for (const sym of S.touched || []) if (!live.has(sym) && !hasPos(pos, sym)) { try { await api("DELETE", "/fapi/v1/algoOpenOrders", {symbol: sym}); } catch (e) {} try { await api("DELETE", "/fapi/v1/allOpenOrders", {symbol: sym}); } catch (e) {} }
   S.touched = [...live];
   saveState(S);
 }
@@ -343,7 +376,7 @@ function plans(A, closeT, equity, prices) {          // bars.time 是收盤時�
   return out;
 }
 
-/* ── 開倉：市價單＋止損＋止盈（各自為 reduceOnly，數量＝這一筆） ── */
+/* ── 開倉：市價單＋止損＋止盈（數量＝這一筆；雙向持倉用 positionSide 指定平哪一邊，單向持倉用 reduceOnly） ── */
 async function openTrade(S, pl, barT, F) {
   const id = cid(pl.sym, pl.strat, barT);
   if (S.trades.some(t => t.id === id) || (S.closed || []).some(t => t.id === id)) return null;   // 同一根 K 的同一訊號只做一次
@@ -357,7 +390,7 @@ async function openTrade(S, pl, barT, F) {
   try { o = await api("GET", "/fapi/v1/order", {symbol: pl.sym, origClientOrderId: id}); }   // 上次執行到一半？先查
   catch (e) { o = null; }
   if (!o) o = await api("POST", "/fapi/v1/order", {symbol: pl.sym, side: pl.side > 0 ? "BUY" : "SELL", type: "MARKET", quantity: qtyS,
-    newClientOrderId: id, newOrderRespType: "RESULT"});
+    ...(HEDGE ? {positionSide: PS(pl.side)} : {}), newClientOrderId: id, newOrderRespType: "RESULT"});
   return afterFill(S, pl, barT, F, id, o);
 }
 async function afterFill(S, pl, barT, F, id, o) {
@@ -403,8 +436,17 @@ async function main() {
     }
     S.acct = tag;
     await syncTime();
+    /* 持倉模式：要雙向持倉。單向時，若帳戶沒有任何持倉與掛單就自動切換；切不了就照單向規則跑（同幣反向略過），每天提醒一次 */
     const dual = await api("GET", "/fapi/v1/positionSide/dual");
-    if (dual.dualSidePosition) { notify("⚠ 需改成單向持倉", "App 合約設定 → 持倉模式改為「單向持倉」後才會下單。", true); return; }
+    HEDGE = !!dual.dualSidePosition;
+    if (!HEDGE && !S.trades.length && !S.pending) {
+      try { await api("POST", "/fapi/v1/positionSide/dual", {dualSidePosition: "true"}); HEDGE = true; log("已把帳戶切換為雙向持倉"); notify("已切換為雙向持倉", "同一個幣可同時持有多單與空單，和回測引擎相同。"); }
+      catch (e) { log(`無法切換為雙向持倉：${e.message}`); }
+    }
+    if (!HEDGE && S.modeWarn !== Math.floor(now / D1)) {
+      S.modeWarn = Math.floor(now / D1); saveState(S);
+      notify("持倉模式仍是單向", "帳戶有持倉或掛單時無法切換。全部出場後程式會自動改成雙向；在那之前，同幣反向的訊號會略過。");
+    }
     if (S.pending) {                                                      // 上次開倉到一半中斷
       const {id, pl, barT: b} = S.pending;
       let o = null; try { o = await api("GET", "/fapi/v1/order", {symbol: pl.sym, origClientOrderId: id}); } catch (e) {}
@@ -446,7 +488,7 @@ async function main() {
   /* 風險上限兩層都要過：①和網頁相同，模擬中尚未出場的倉位先佔額度（與回測、前向驗證同一套規則）
      ②實際帳戶已開的倉位（真正承擔的風險）。名目上限＝權益 × 有效槓桿上限 */
   const SKIP = {risk: "超過總風險上限", coin: "超過單幣風險上限", lev: "超過總名目上限", opposite: "同幣已有反向倉位（單向持倉無法同時多空）"};
-  const B = CORE.budget(A.realRun, A.riskPct, CORE.defaultRisk().max_eff_lev);
+  const B = CORE.budget(A.realRun, A.riskPct, CORE.defaultRisk().max_eff_lev, trade && !HEDGE);   // 只通知模式依雙向持倉（網頁同）
   const cap = B.cap, coinCap = B.coinCap, levCap = B.levCap;
   let used = (S.trades || []).reduce((s, t) => s + t.riskUsd / eq, 0);
   let usedNot = (S.trades || []).reduce((s, t) => s + t.qty * (prices[t.sym] || t.entry) / eq, 0);
@@ -464,14 +506,14 @@ async function main() {
     if (!why) { const k = CORE.budgetTake(B, pl.sym, pl.side, pl.actRisk, pl.notional / eq); if (k) why = SKIP[k]; }       // ①引擎規則
     if (!why && (used + pl.actRisk > cap + 1e-9 || (usedCoin[pl.sym] || 0) + pl.actRisk > coinCap + 1e-9)) why = "實際帳戶持倉已達風險上限";   // ②實際帳戶
     if (!why && usedNot + pl.notional / eq > levCap + 1e-9) why = "實際帳戶持倉已達總名目上限";
-    if (!why && pos[pl.sym] && Math.sign(pos[pl.sym]) !== pl.side) why = SKIP.opposite;
+    if (!why && trade && !HEDGE && (pos[pk(pl.sym, -pl.side)] || 0) > 0) why = SKIP.opposite;
     if (!why && trade && !F[pl.sym]) why = "交易端沒有這個合約";
     if (why) { lines.push(`略過 ${tag}：${why}`); continue; }
     if (!trade) {
       const tp = pl.st.tp_atr ? pl.price + pl.side * pl.st.tp_atr * pl.u : null, d = pl.price < 10 ? 4 : 2;
       const gain = tp ? pl.qty * (pl.st.tp_atr * pl.u - (E.FEE_BPS + E.SLIP_BPS + MAKER_BPS) / 1e4 * pl.price) : null;
       lines.push(`${tag} ${E.qtyFmt(pl.qty, (A.filters[pl.sym] || {step: 0.001}).step)} ${E.coin(pl.sym)}、逐倉 ${pl.lev}x、止損 ${(pl.price - pl.side * pl.dist).toFixed(d)}（虧約 ${pl.risk.toFixed(2)}U）${tp ? `、止盈 ${tp.toFixed(d)}（賺約 ${gain.toFixed(2)}U）` : ""}`);
-      used += pl.actRisk; usedNot += pl.notional / eq; usedCoin[pl.sym] = (usedCoin[pl.sym] || 0) + pl.actRisk; pos[pl.sym] = (pos[pl.sym] || 0) + pl.side * pl.qty;
+      used += pl.actRisk; usedNot += pl.notional / eq; usedCoin[pl.sym] = (usedCoin[pl.sym] || 0) + pl.actRisk;
       continue;
     }
     const q = roundTo(pl.qty, F[pl.sym].step, "floor");
@@ -479,7 +521,7 @@ async function main() {
     try {
       const t = await openTrade(S, {...pl, qty: q}, barT, F[pl.sym]);
       if (t) {
-        used += t.riskUsd / eq; usedNot += t.qty * t.entry / eq; usedCoin[pl.sym] = (usedCoin[pl.sym] || 0) + t.riskUsd / eq; pos[pl.sym] = (pos[pl.sym] || 0) + t.side * t.qty;
+        used += t.riskUsd / eq; usedNot += t.qty * t.entry / eq; usedCoin[pl.sym] = (usedCoin[pl.sym] || 0) + t.riskUsd / eq; pos[pk(pl.sym, pl.side)] = (pos[pk(pl.sym, pl.side)] || 0) + t.qty;
         const gain = t.tp === null ? null : t.qty * (Math.abs(t.tp - t.entry) - (E.FEE_BPS + E.SLIP_BPS + MAKER_BPS) / 1e4 * t.entry);
         lines.push(`已開 ${tag} ${t.qtyS} @ ${t.entry.toFixed(dec(F[pl.sym].tick))}，止損 ${t.slS}（虧約 ${t.riskUsd.toFixed(2)}U）${t.tpS ? `、止盈 ${t.tpS}（賺約 ${gain.toFixed(2)}U）` : ""}`);
       }

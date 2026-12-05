@@ -481,9 +481,11 @@ CORE.portfolio = function (inst, R, opt) {
   return {times, curve, trades, skipped, open, maxOpenSeen, maxCoinSeen, eq};   // eq：最後的已實現權益（開倉檢查用的基準）
 };
 /* 下單前的風險額度（網頁下單卡與自動交易共用）：起點是模擬中尚未出場的倉位，檢查順序與 CORE.portfolio 開倉時相同
-   （總風險 → 單幣風險 → 總名目），全部以「占權益比例」計，最後加上單向持倉的限制（同幣不能同時多空，引擎沒有這條） */
-CORE.budget = function (run, riskPct, maxLev) {
-  const b = {cap: 6 * riskPct, coinCap: 3 * riskPct, levCap: maxLev, used: 0, coin: {}, not: 0, sides: {}, n: run.open.length};
+   （總風險 → 單幣風險 → 總名目），全部以「占權益比例」計。
+   帳戶用雙向持倉（預設，2026/12/5 起）時與引擎完全相同；oneWay＝true（單向持倉帳戶）才多一條：同幣不能同時多空 */
+CORE.POSITION_MODE = "hedge";
+CORE.budget = function (run, riskPct, maxLev, oneWay = false) {
+  const b = {cap: 6 * riskPct, coinCap: 3 * riskPct, levCap: maxLev, used: 0, coin: {}, not: 0, sides: {}, n: run.open.length, oneWay};
   for (const o of run.open) {
     const r = o.risk / run.eq;
     b.used += r; b.coin[o.sym] = (b.coin[o.sym] || 0) + r; b.not += o.qty * o.mark / run.eq;
@@ -496,7 +498,7 @@ CORE.budgetTake = function (b, sym, side, risk, notional) {     // risk、notion
   if (b.used + risk > b.cap + 1e-9) return "risk";
   if ((b.coin[sym] || 0) + risk > b.coinCap + 1e-9) return "coin";
   if (b.not + notional > b.levCap + 1e-9) return "lev";
-  if (b.sides[sym] && b.sides[sym].has(-side)) return "opposite";
+  if (b.oneWay && b.sides[sym] && b.sides[sym].has(-side)) return "opposite";
   b.used += risk; b.coin[sym] = (b.coin[sym] || 0) + risk; b.not += notional;
   (b.sides[sym] = b.sides[sym] || new Set()).add(side);
   return null;
@@ -530,9 +532,9 @@ CORE.portfolioStats = function (res, R, from = -Infinity, to = Infinity) {
   return {cagr, mdd, sharpe: sr * Math.sqrt(365), psr: psr(rets, 0), ci: [percentile(boot, 2.5), percentile(boot, 97.5)], pT, p0,
     q25: percentile(boot, 25), q50: percentile(boot, 50), pHalf, ddMed: percentile(bootDD, 50), yearly, yrs, start: days[0] * 86400000};
 };
-/* 同幣反向：回測中開倉時，同一個幣已有反向持倉的交易（單向持倉帳戶做不到，會被略過）。
+/* 同幣反向：回測中開倉時，同一個幣已有反向持倉的交易（單向持倉帳戶做不到；雙向持倉帳戶照常下單）。
    判定與引擎同序：同一根 K 先出場再進場，所以反向倉位在這根出場就不算衝突；同一根 K 兩個策略同時反向，排在後面的策略算衝突。
-   事前固定的規則：衝突交易 ≤ 總筆數 2%，且與其他交易的平均 R 差異不顯著（95%）→ 維持單向持倉；否則改用雙向持倉。 */
+   原本事前規則（≤ 2% 且差異不顯著 → 單向）在真實資料為 1.5%、不顯著；2026/12/5 你決定改用雙向持倉，讓實單與驗證系統完全一致。 */
 CORE.HEDGE_RULE = {share: 0.02};
 CORE.oppositeStats = function (trades, open = []) {
   const order = Object.keys(CORE.FROZEN.strats), bySym = {};
