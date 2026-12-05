@@ -477,8 +477,29 @@ CORE.portfolio = function (inst, R, opt) {
       maxCoinSeen = Math.max(maxCoinSeen, coinRisk[x.sym] / eq);
     }
   }
-  const open = slots.filter(sl => sl.pos).map(sl => ({sym: inst[sl.a].sym, tf: inst[sl.a].tf || 240, strat: sl.name, ...sl.pos}));
-  return {times, curve, trades, skipped, open, maxOpenSeen, maxCoinSeen};
+  const open = slots.filter(sl => sl.pos).map(sl => ({sym: inst[sl.a].sym, tf: inst[sl.a].tf || 240, strat: sl.name, ...sl.pos, mark: inst[sl.a].bars.close[last[sl.a]]}));
+  return {times, curve, trades, skipped, open, maxOpenSeen, maxCoinSeen, eq};   // eq：最後的已實現權益（開倉檢查用的基準）
+};
+/* 下單前的風險額度（網頁下單卡與自動交易共用）：起點是模擬中尚未出場的倉位，檢查順序與 CORE.portfolio 開倉時相同
+   （總風險 → 單幣風險 → 總名目），全部以「占權益比例」計，最後加上單向持倉的限制（同幣不能同時多空，引擎沒有這條） */
+CORE.budget = function (run, riskPct, maxLev) {
+  const b = {cap: 6 * riskPct, coinCap: 3 * riskPct, levCap: maxLev, used: 0, coin: {}, not: 0, sides: {}, n: run.open.length};
+  for (const o of run.open) {
+    const r = o.risk / run.eq;
+    b.used += r; b.coin[o.sym] = (b.coin[o.sym] || 0) + r; b.not += o.qty * o.mark / run.eq;
+    (b.sides[o.sym] = b.sides[o.sym] || new Set()).add(o.side);
+  }
+  b.held = b.used; b.heldNot = b.not;
+  return b;
+};
+CORE.budgetTake = function (b, sym, side, risk, notional) {     // risk、notional＝占權益比例；可下單回傳 null 並記入額度，否則回傳略過原因
+  if (b.used + risk > b.cap + 1e-9) return "risk";
+  if ((b.coin[sym] || 0) + risk > b.coinCap + 1e-9) return "coin";
+  if (b.not + notional > b.levCap + 1e-9) return "lev";
+  if (b.sides[sym] && b.sides[sym].has(-side)) return "opposite";
+  b.used += risk; b.coin[sym] = (b.coin[sym] || 0) + risk; b.not += notional;
+  (b.sides[sym] = b.sides[sym] || new Set()).add(side);
+  return null;
 };
 /* 組合統計：年化、回撤、Sharpe、PSR、前後半段、逐年、區塊 bootstrap 的年化信賴區間 */
 CORE.portfolioStats = function (res, R, from = -Infinity, to = Infinity) {

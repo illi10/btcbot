@@ -313,12 +313,12 @@ async function analyze(equity) {
   const ddStop = Math.min(0.5, Math.abs(row.st.mdd) * CORE.TRIAL.ddMult), dd = CORE.ddSince(row.run, CORE.FREEZE), stopDD = dd.max <= -ddStop;
   const mode = stopFW || stopDD ? "stop" : FW.status === "pass" ? "proven" : trialOK ? "trial" : "paper";
   const dctx = CORE.dimContext(inst);
-  return {FW, SYS, Q, mode, riskPct, ddStop, dd, curTop, filters, dctx, provider: p, viaFapi};
+  return {FW, SYS, Q, mode, riskPct, ddStop, dd, curTop, filters, dctx, provider: p, viaFapi, realRun: row.run};
 }
 
 /* 依網頁下單卡相同規則產生訂單計畫（只取剛收盤那根 K 的新訊號） */
 function plans(A, closeT, equity, prices) {          // bars.time 是收盤時間
-  const openMap = new Map(A.FW.run.open.map(o => [o.sym + "|" + o.tf + "|" + o.strat, o]));
+  const openMap = new Map(A.realRun.open.map(o => [o.sym + "|" + o.tf + "|" + o.strat, o]));   // 和網頁相同：以你的資金實測的模擬
   const cur = new Set(A.curTop), out = [];
   for (const x of A.FW.I) {
     if (!cur.has(x.sym)) continue;
@@ -443,9 +443,13 @@ async function main() {
   if (trade && S.nav && S.nav.index <= S.nav.peak * (1 - A.ddStop)) blocks.push(`實際帳戶（扣除入出金）從高點回落達 ${(A.ddStop * 100).toFixed(0)}%`);
   if (trade && S.nav && S.day && S.nav.index <= S.day.idx * (1 - 0.03)) blocks.push("今日交易虧損已達 3%");
 
-  /* 風險上限：沿用網頁規則，並把已開的實際倉位算進去 */
-  const cap = 6 * A.riskPct, coinCap = 3 * A.riskPct;
+  /* 風險上限兩層都要過：①和網頁相同，模擬中尚未出場的倉位先佔額度（與回測、前向驗證同一套規則）
+     ②實際帳戶已開的倉位（真正承擔的風險）。名目上限＝權益 × 有效槓桿上限 */
+  const SKIP = {risk: "超過總風險上限", coin: "超過單幣風險上限", lev: "超過總名目上限", opposite: "同幣已有反向倉位（單向持倉無法同時多空）"};
+  const B = CORE.budget(A.realRun, A.riskPct, CORE.defaultRisk().max_eff_lev);
+  const cap = B.cap, coinCap = B.coinCap, levCap = B.levCap;
   let used = (S.trades || []).reduce((s, t) => s + t.riskUsd / eq, 0);
+  let usedNot = (S.trades || []).reduce((s, t) => s + t.qty * (prices[t.sym] || t.entry) / eq, 0);
   const usedCoin = {}; for (const t of S.trades || []) usedCoin[t.sym] = (usedCoin[t.sym] || 0) + t.riskUsd / eq;
   const lines = [];
   const pos = trade ? await positions() : {};
@@ -457,15 +461,17 @@ async function main() {
     if (!why && S.trades.some(t => t.sym === pl.sym && t.strat === pl.strat)) why = "同幣同策略已有持倉";
     if (!why && pl.drift > E.DRIFT_UNIT) why = `價格已偏離 ${pl.drift.toFixed(2)} 單位`;
     if (!why && pl.qty <= 0) why = "資金不足以下最小量";
-    if (!why && (used + pl.actRisk > cap + 1e-9 || (usedCoin[pl.sym] || 0) + pl.actRisk > coinCap + 1e-9)) why = "超過風險上限";
-    if (!why && trade && pos[pl.sym] && Math.sign(pos[pl.sym]) !== pl.side) why = "同幣已有反向倉位（單向持倉無法同時多空）";
+    if (!why) { const k = CORE.budgetTake(B, pl.sym, pl.side, pl.actRisk, pl.notional / eq); if (k) why = SKIP[k]; }       // ①引擎規則
+    if (!why && (used + pl.actRisk > cap + 1e-9 || (usedCoin[pl.sym] || 0) + pl.actRisk > coinCap + 1e-9)) why = "實際帳戶持倉已達風險上限";   // ②實際帳戶
+    if (!why && usedNot + pl.notional / eq > levCap + 1e-9) why = "實際帳戶持倉已達總名目上限";
+    if (!why && pos[pl.sym] && Math.sign(pos[pl.sym]) !== pl.side) why = SKIP.opposite;
     if (!why && trade && !F[pl.sym]) why = "交易端沒有這個合約";
     if (why) { lines.push(`略過 ${tag}：${why}`); continue; }
     if (!trade) {
       const tp = pl.st.tp_atr ? pl.price + pl.side * pl.st.tp_atr * pl.u : null, d = pl.price < 10 ? 4 : 2;
       const gain = tp ? pl.qty * (pl.st.tp_atr * pl.u - (E.FEE_BPS + E.SLIP_BPS + MAKER_BPS) / 1e4 * pl.price) : null;
       lines.push(`${tag} ${E.qtyFmt(pl.qty, (A.filters[pl.sym] || {step: 0.001}).step)} ${E.coin(pl.sym)}、逐倉 ${pl.lev}x、止損 ${(pl.price - pl.side * pl.dist).toFixed(d)}（虧約 ${pl.risk.toFixed(2)}U）${tp ? `、止盈 ${tp.toFixed(d)}（賺約 ${gain.toFixed(2)}U）` : ""}`);
-      used += pl.actRisk; usedCoin[pl.sym] = (usedCoin[pl.sym] || 0) + pl.actRisk;
+      used += pl.actRisk; usedNot += pl.notional / eq; usedCoin[pl.sym] = (usedCoin[pl.sym] || 0) + pl.actRisk; pos[pl.sym] = (pos[pl.sym] || 0) + pl.side * pl.qty;
       continue;
     }
     const q = roundTo(pl.qty, F[pl.sym].step, "floor");
@@ -473,7 +479,7 @@ async function main() {
     try {
       const t = await openTrade(S, {...pl, qty: q}, barT, F[pl.sym]);
       if (t) {
-        used += t.riskUsd / eq; usedCoin[pl.sym] = (usedCoin[pl.sym] || 0) + t.riskUsd / eq; pos[pl.sym] = (pos[pl.sym] || 0) + t.side * t.qty;
+        used += t.riskUsd / eq; usedNot += t.qty * t.entry / eq; usedCoin[pl.sym] = (usedCoin[pl.sym] || 0) + t.riskUsd / eq; pos[pl.sym] = (pos[pl.sym] || 0) + t.side * t.qty;
         const gain = t.tp === null ? null : t.qty * (Math.abs(t.tp - t.entry) - (E.FEE_BPS + E.SLIP_BPS + MAKER_BPS) / 1e4 * t.entry);
         lines.push(`已開 ${tag} ${t.qtyS} @ ${t.entry.toFixed(dec(F[pl.sym].tick))}，止損 ${t.slS}（虧約 ${t.riskUsd.toFixed(2)}U）${t.tpS ? `、止盈 ${t.tpS}（賺約 ${gain.toFixed(2)}U）` : ""}`);
       }
