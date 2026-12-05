@@ -151,13 +151,40 @@ const dec = s => Math.max(0, Math.ceil(-Math.log10(s) - 1e-9));
 const roundTo = (x, s, mode = "round") => { const k = Math[mode](x / s + (mode === "floor" ? 1e-9 : mode === "ceil" ? -1e-9 : 0)); return +(k * s).toFixed(dec(s)); };
 const cid = (...a) => "bt" + crypto.createHash("sha1").update(a.join("|")).digest("hex").slice(0, 26);
 
-async function getAlgo(clientAlgoId) { try { return await api("GET", "/fapi/v1/algoOrder", {clientAlgoId}); } catch (e) { return null; } }
+/* 「查無此單」和「查詢失敗」要分開：Binance 對「已取消或過期、沒有成交、建立超過 3 天」的單（條件單與一般單都是）直接回查無此單。
+   查無此單 → 回傳 {notFound}（之後再用「目前掛單清單」確認）；網路或其他錯誤 → null（這次不動作，下次再查） */
+const isNotFound = e => e && (e.code === -2013 || /does not exist|not exist|not found|unknown order/i.test(e.message || ""));
+const NOTFOUND = {algoStatus: "EXPIRED", notFound: true, actualPrice: "0"};
+async function getAlgo(clientAlgoId) { try { return await api("GET", "/fapi/v1/algoOrder", {clientAlgoId}); } catch (e) { return isNotFound(e) ? {...NOTFOUND} : null; } }
 async function cancelAlgo(clientAlgoId) { try { await api("DELETE", "/fapi/v1/algoOrder", {clientAlgoId}); return true; } catch (e) { return false; } }
 /* 止盈＝一般限價單（只減倉、GTC，從開倉起就掛在止盈價，成交收掛單費）；狀態換算成和條件單相同的字樣 */
 const LIM_STATUS = {FILLED: "FINISHED", NEW: "NEW", PARTIALLY_FILLED: "NEW", CANCELED: "CANCELED", EXPIRED: "EXPIRED", REJECTED: "REJECTED", EXPIRED_IN_MATCH: "EXPIRED"};
 async function getLimit(sym, id) {
   try { const o = await api("GET", "/fapi/v1/order", {symbol: sym, origClientOrderId: id}); return {algoStatus: LIM_STATUS[o.status] || o.status, actualPrice: o.avgPrice, raw: o}; }
-  catch (e) { return null; }
+  catch (e) { return isNotFound(e) ? {...NOTFOUND} : null; }
+}
+/* 查無此單時，用目前掛單清單再確認一次：還掛著就當作有效，不在清單上才當作已失效（之後補掛）；清單也查不到就這次不動作 */
+async function confirmMissing(t, kind, o) {
+  if (!o || !o.notFound) return o;
+  try {
+    const js = await api("GET", kind === "sl" ? "/fapi/v1/openAlgoOrders" : "/fapi/v1/openOrders", {symbol: t.sym});
+    const list = Array.isArray(js) ? js : js.orders || [];
+    const hit = list.find(x => (kind === "sl" ? x.clientAlgoId : x.clientOrderId) === t[kind + "Id"]);
+    if (!hit) return o;
+    return kind === "sl" ? hit : {algoStatus: LIM_STATUS[hit.status] || hit.status, actualPrice: hit.avgPrice, raw: hit};
+  } catch (e) { return null; }
+}
+/* 止損條件單已觸發：觸發後送出的市價單（actualOrderId）到底有沒有成交。回傳 {filled, px}，或 null＝還不確定（下次再看） */
+async function slFill(t, sl) {
+  if (+sl.actualPrice > 0) return {filled: true, px: +sl.actualPrice};
+  if (sl.actualOrderId) {
+    try {
+      const o = await api("GET", "/fapi/v1/order", {symbol: t.sym, orderId: sl.actualOrderId});
+      if (+o.executedQty > 0) return {filled: true, px: +o.avgPrice || t.sl};
+      return ["NEW", "PARTIALLY_FILLED"].includes(o.status) ? null : {filled: false};
+    } catch (e) { return null; }
+  }
+  return sl.algoStatus === "FINISHED" ? {filled: false} : null;          // TRIGGERED 但還沒有成交單：等下一次
 }
 async function cancelLimit(sym, id) { try { await api("DELETE", "/fapi/v1/order", {symbol: sym, origClientOrderId: id}); return true; } catch (e) { return false; } }
 const getProt = (t, kind) => !t[kind + "Id"] ? Promise.resolve(null) : kind === "sl" ? getAlgo(t.slId) : getLimit(t.sym, t.tpId);
@@ -231,18 +258,20 @@ async function reconcile(S) {
   for (const t of S.trades) { const k = pk(t.sym, t.side); trackedKey[k] = (trackedKey[k] || 0) + (t.remQ ?? t.qty); }
   for (const t of [...S.trades]) {
     const key = pk(t.sym, t.side), amt = pos[key] || 0;                  // 這一筆所屬方向的持倉（同方向多筆會合併）
-    const sl = await getProt(t, "sl"), tp = await getProt(t, "tp");
+    const sl = await confirmMissing(t, "sl", await getProt(t, "sl")), tp = await confirmMissing(t, "tp", await getProt(t, "tp"));
     /* base＝目前這張止盈單下單時的數量（止盈部分成交後被撤再補掛，會換成剩餘數量）；rem＝這一筆還在場上的數量 */
     const base = t.remQ ?? t.qty, exec0 = tp && tp.raw ? +tp.raw.executedQty || 0 : 0, rem = base - exec0;
-    let exit = null, slGhost = false;
+    let exit = null, slGhost = false, slWait = false;
     if (sl && CLOSED.has(sl.algoStatus)) {
-      /* 止損條件單顯示已觸發，但沒有成交價、而且這個方向的持倉沒有少掉這一筆（觸發後的市價單沒成交）：不能當作已出場 */
-      if (!(+sl.actualPrice > 0) && amt > (trackedKey[key] || 0) - 0.5 * rem) {
-        slGhost = true;
-        notify("⚠ 止損觸發但倉位沒減少", `${t.sym}：重新掛止損；若價格已越過止損，改為立即市價平倉。`, true);
-      } else exit = {why: "止損", px: +sl.actualPrice || t.sl};
+      /* 止損條件單已觸發：以觸發後市價單的成交為準；沒成交、而且這個方向的持倉也沒有少掉這一筆 → 不能當作已出場，重掛止損 */
+      const f = await slFill(t, sl), reduced = amt <= (trackedKey[key] || 0) - 0.5 * rem;
+      if (f && f.filled) exit = {why: "止損", px: f.px};
+      else if (reduced) exit = {why: "止損", px: t.sl};
+      else if (f && !f.filled) { slGhost = true; notify("⚠ 止損觸發但倉位沒減少", `${t.sym}：重新掛止損；若價格已越過止損，改為立即市價平倉。`, true); }
+      else slWait = true;                                                // 觸發中、成交狀態還不確定：這次不動作
     }
     else if (tp && CLOSED.has(tp.algoStatus)) exit = {why: "止盈", px: +tp.actualPrice || t.tp};
+    if (slWait) continue;
     if (!exit && !slGhost && amt < rem * 0.5) exit = {why: "倉位已不在（可能手動平倉或強平）", px: NaN};
     if (exit) {
       if (exit.why === "止損") await cancelProt(t, "tp");
@@ -427,7 +456,7 @@ async function openTrade(S, pl, barT, F) {
   S.pending = {id, pl, barT}; saveState(S);                            // 先記下，萬一中途當掉，下次可接手
   let o;
   try { o = await api("GET", "/fapi/v1/order", {symbol: pl.sym, origClientOrderId: id}); }   // 上次執行到一半？先查
-  catch (e) { o = null; }
+  catch (e) { if (!isNotFound(e)) throw e; o = null; }                  // 查詢失敗（不是查無此單）就不下單，避免同一筆下兩次
   if (!o) o = await api("POST", "/fapi/v1/order", {symbol: pl.sym, side: pl.side > 0 ? "BUY" : "SELL", type: "MARKET", quantity: qtyS,
     ...(HEDGE ? {positionSide: PS(pl.side)} : {}), newClientOrderId: id, newOrderRespType: "RESULT"});
   return afterFill(S, pl, barT, F, id, o);
@@ -488,7 +517,9 @@ async function main() {
     }
     if (S.pending) {                                                      // 上次開倉到一半中斷
       const {id, pl, barT: b} = S.pending;
-      let o = null; try { o = await api("GET", "/fapi/v1/order", {symbol: pl.sym, origClientOrderId: id}); } catch (e) {}
+      let o = null;
+      try { o = await api("GET", "/fapi/v1/order", {symbol: pl.sym, origClientOrderId: id}); }
+      catch (e) { if (!isNotFound(e)) throw new Error(`查不到上次中斷的開倉（${pl.sym}），下次再確認：${e.message}`); }
       if (o && +o.executedQty > 0) { log(`接手中斷的開倉 ${pl.sym}`); await afterFill(S, pl, b, (await tradeFilters())[pl.sym], id, o); }
       else { delete S.pending; saveState(S); }
     }
