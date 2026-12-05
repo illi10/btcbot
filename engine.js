@@ -530,6 +530,25 @@ CORE.portfolioStats = function (res, R, from = -Infinity, to = Infinity) {
   return {cagr, mdd, sharpe: sr * Math.sqrt(365), psr: psr(rets, 0), ci: [percentile(boot, 2.5), percentile(boot, 97.5)], pT, p0,
     q25: percentile(boot, 25), q50: percentile(boot, 50), pHalf, ddMed: percentile(bootDD, 50), yearly, yrs, start: days[0] * 86400000};
 };
+/* 同幣反向：回測中開倉時，同一個幣已有反向持倉的交易（單向持倉帳戶做不到，會被略過）。
+   判定與引擎同序：同一根 K 先出場再進場，所以反向倉位在這根出場就不算衝突；同一根 K 兩個策略同時反向，排在後面的策略算衝突。
+   事前固定的規則：衝突交易 ≤ 總筆數 2%，且與其他交易的平均 R 差異不顯著（95%）→ 維持單向持倉；否則改用雙向持倉。 */
+CORE.HEDGE_RULE = {share: 0.02};
+CORE.oppositeStats = function (trades, open = []) {
+  const order = Object.keys(CORE.FROZEN.strats), bySym = {};
+  for (const t of trades.concat(open.map(o => ({...o, exit_t: Infinity, open: true})))) (bySym[t.sym] = bySym[t.sym] || []).push(t);
+  const hit = [], rest = [];
+  for (const t of trades) {
+    const c = bySym[t.sym].some(y => y !== t && y.side === -t.side &&
+      ((y.t0 < t.t0 && y.exit_t > t.t0) || (y.t0 === t.t0 && order.indexOf(y.strat) < order.indexOf(t.strat))));
+    (c ? hit : rest).push(t.pnl / t.risk);
+  }
+  const sum = a => a.reduce((s, v) => s + v, 0), all = sum(hit) + sum(rest);
+  const diff = CORE.bootDiff(hit, rest, 2000, 11, 0.05), sig = Number.isFinite(diff[0]) && (diff[0] > 0 || diff[1] < 0);
+  const share = trades.length ? hit.length / trades.length : 0;
+  return {n: hit.length, total: trades.length, share, avgR: hit.length ? mean(hit) : NaN, ci: CORE.bootMean(hit), restR: rest.length ? mean(rest) : NaN,
+    diff, sig, sumR: sum(hit), sumShare: all !== 0 ? sum(hit) / all : NaN, hedge: share > CORE.HEDGE_RULE.share || sig};
+};
 CORE.slotStats = function (trades, splitT) {
   const by = {};
   trades.forEach(x => { const k = x.sym + "|" + (x.tf || 240) + "|" + x.strat; (by[k] = by[k] || []).push(x); });
